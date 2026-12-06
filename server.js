@@ -1,10 +1,9 @@
 const express = require('express');
-app.use(require('./board'));
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-
 const app = express();
+app.use(require('./board'));
 const server = http.createServer(app);
 const io = new Server(server);
 
