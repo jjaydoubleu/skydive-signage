@@ -106,7 +106,7 @@ router.get('/board', (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.send(`<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="refresh" content="60">
+<meta http-equiv="refresh" content="30">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Trip Status</title>
 <style>
@@ -177,7 +177,7 @@ h1{margin:0 0 4px}a{color:#0a2342}
 .pending{background:#ffc72c;color:#0a2342}.open{background:#1fa74a;color:#fff}.cancelled{background:#d62828;color:#fff}
 </style></head><body>
 <h1>Trip Board Controller</h1>
-<p>Changes show on the TV within 1 minutes. Everything resets to PENDING each new day. <a href="/board" target="_blank">Open TV view</a></p>
+<p>Changes show on the TV within 30 seconds. Everything resets to PENDING each new day. <a href="/board" target="_blank">Open TV view</a></p>
 ${all}${rows}
 </body></html>`);
 });
