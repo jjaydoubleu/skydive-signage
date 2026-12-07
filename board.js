@@ -1,0 +1,273 @@
+// Trip status board: airport-style TV display + staff controller.
+// Mount in your existing Express server:   app.use(require('./board'));
+// TV:         /board          (portrait, server-rendered, meta refresh – no JS needed)
+// Controller: /board/control  (add ?pin=XXXX if you set the BOARD_PIN env var)
+
+const express = require('express');
+const router = express.Router();
+
+const TZ = 'Pacific/Auckland';
+
+// ---- EDIT THIS: first trip, last trip and gap in minutes ----
+const FIRST = '06:00', LAST = '17:00', STEP_MIN = 30;
+const TRIP_TIMES = (() => {
+  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+  const out = [];
+  for (let m = toMin(FIRST); m <= toMin(LAST); m += STEP_MIN) {
+    out.push(String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'));
+  }
+  return out;
+})();
+
+// Wording of the small note shown under the status on the TV
+const SPACE_LABELS = { limited: 'LIMITED SPACES', full: 'FULLY BOOKED' };
+
+const STATUSES = {
+  pending:   { label: 'PENDING',       cls: 'pending'   },
+  open:      { label: 'CHECK IN OPEN', cls: 'open'      },
+  cancelled: { label: 'CANCELLED',     cls: 'cancelled' },
+};
+
+// ---- State (in memory; resets to PENDING each new NZ day) ----
+const DEFAULT_LAST_SHOWN = '13:00'; // trips after this are hidden from the TV until ticked in the controller
+let state = { date: nzDate(), status: {}, shown: {}, spaces: {} };
+
+function nzDate() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
+}
+function freshDay() {
+  const today = nzDate();
+  if (state.date !== today) state = { date: today, status: {}, shown: {}, spaces: {} };
+}
+function getStatus(time) {
+  freshDay();
+  return state.status[time] || 'pending';
+}
+function isShown(t) {
+  freshDay();
+  return t in state.shown ? state.shown[t] : t <= DEFAULT_LAST_SHOWN;
+}
+function label12(t) {
+  const [h, m] = t.split(':').map(Number);
+  const ap = h >= 12 ? 'PM' : 'AM';
+  return `${h % 12 === 0 ? 12 : h % 12}:${String(m).padStart(2, '0')} ${ap}`;
+}
+function nzClock() {
+  return new Date().toLocaleTimeString('en-NZ', { timeZone: TZ, hour: 'numeric', minute: '2-digit', hour12: true }).toUpperCase();
+}
+function nzDateLong() {
+  return new Date().toLocaleDateString('en-NZ', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long' });
+}
+
+// ---- TV display ----
+router.get('/board', (req, res) => {
+  const visible = TRIP_TIMES.filter(isShown);
+  const n = Math.max(visible.length, 1);
+  const rowHn = Math.min(86 / n, 8.6);
+  const rowH = rowHn.toFixed(2), tableH = (rowHn * n).toFixed(2);
+  const hasNote = visible.some(t => state.spaces[t] !== undefined);
+  const fTime = Math.min(rowHn * 0.74, 4.2).toFixed(2);
+  const fStatus = Math.min(rowHn * (hasNote ? 0.36 : 0.6), 2.5).toFixed(2);
+  const fSub = Math.min(rowHn * 0.22, 1.5).toFixed(2);
+  const fAp = Math.min(rowHn * 0.5, 2.3).toFixed(2);
+  const noteFor = (t, key) => {
+    const v = state.spaces[t];
+    if (v === undefined || key === 'cancelled') return '';
+    if (v === 'limited') return `(${SPACE_LABELS.limited})`;
+    if (v === 'full' || v <= 0) return `(${SPACE_LABELS.full})`;
+    return `(${v} ${v === 1 ? 'SPACE' : 'SPACES'} LEFT)`;
+  };
+  const uH = (req.query.rotate || process.env.BOARD_ROTATE || '').toLowerCase().match(/^c?cw$/) ? 'vw' : 'vh';
+  const rows = !visible.length
+    ? `<tr style="height:${rowH}${uH}"><td colspan="2" style="text-align:center;font-size:3${uH};color:#9fb3c8;font-weight:bold">NO TRIPS SCHEDULED</td></tr>`
+    : visible.map((t, i) => {
+    const s = STATUSES[getStatus(t)];
+    return `<tr class="r${i % 2}" style="height:${rowH}${uH}">
+      <td class="time">${label12(t).replace(' ','<span class="ap">')}</span></td>
+      <td class="status ${s.cls}"><div class="st-main">${s.label}</div>${noteFor(t, getStatus(t)) ? `<div class="st-sub">${noteFor(t, getStatus(t))}</div>` : ''}</td></tr>`;
+  }).join('');
+
+  // Rotation for a physically rotated TV: /board?rotate=cw or ?rotate=ccw (or set BOARD_ROTATE env). ?rotate=off disables.
+  const q = String(req.query.rotate || process.env.BOARD_ROTATE || '').toLowerCase();
+  const rot = (q === 'cw' || q === 'ccw') ? q : '';
+  const swapUnits = c => c.replace(/(\d*\.?\d+)(vw|vh)/g, (m, n, u) => n + (u === 'vw' ? 'vh' : 'vw'));
+  const boardCssRaw = `table{border-collapse:collapse;border-spacing:0}
+.frame{width:100%;height:100%;table-layout:fixed}
+.boardcell{width:72%;vertical-align:top}
+.side{width:28%;vertical-align:top;background:#f2f2ee;color:#0a2342;padding:3vh 2.6vw;border-left:.8vw solid #ffc72c}
+
+.head{width:100%;height:9vh;background:#0a2342}
+.head td{vertical-align:middle;padding:0 2.4vw}
+.title{font-size:3vh;white-space:nowrap;font-weight:bold;color:#ffc72c}
+.date{font-size:2vh;white-space:nowrap;color:#cdd8e6;padding-top:.4vh}
+.clock{text-align:right;font-size:3.6vh;font-weight:bold;color:#fff;white-space:nowrap}
+
+.cols{width:100%;height:3.4vh;background:#06172c;color:#9fb3c8;font-size:1.9vh;font-weight:bold}
+.cols td{padding:0 2.4vw;vertical-align:middle}
+
+.rows{width:100%;table-layout:fixed;height:${tableH}vh}
+.rows .time{width:42%;padding-left:2.4vw;font-size:${fTime}vh;font-weight:bold;color:#ffc72c;white-space:nowrap}
+.rows .status{width:58%;text-align:center;font-size:${fStatus}vh;font-weight:bold;white-space:nowrap}
+.clock .ap{font-size:2.3vh;color:#e6b21f;padding-left:.6vh}
+.rows .ap{font-size:${fAp}vh;color:#e6b21f;padding-left:.6vh}
+.r0 .time{background:#0d2d54}
+.r1 .time{background:#0a2342}
+.st-main{line-height:1.05;white-space:nowrap}
+.st-sub{font-size:${fSub}vh;line-height:1.1;margin-top:.2vh;white-space:nowrap}
+.pending{background:#ffc72c;color:#0a2342}
+.open{background:#1fa74a;color:#fff}
+.cancelled{background:#d62828;color:#fff}
+.rows tr{border-bottom:.3vh solid #06172c}
+
+.msg-en{font-size:3.2vw;font-weight:bold;line-height:1.3}
+.msg-zh{font-size:3.2vw;line-height:1.45;color:#a4590a;margin-top:1.6vh;font-weight:bold}
+.divider{height:.6vh;background:#0a2342;margin:5vh 0}
+`;
+  const boardCss = rot ? swapUnits(boardCssRaw) : boardCssRaw;
+  const stageCss = rot === 'cw'
+    ? '#stage{position:absolute;top:0;left:0;width:100vh;height:100vw;-webkit-transform-origin:0 0;transform-origin:0 0;-webkit-transform:translateX(100vw) rotate(90deg);transform:translateX(100vw) rotate(90deg)}'
+    : rot === 'ccw'
+    ? '#stage{position:absolute;top:0;left:0;width:100vh;height:100vw;-webkit-transform-origin:0 0;transform-origin:0 0;-webkit-transform:translateY(100vh) rotate(-90deg);transform:translateY(100vh) rotate(-90deg)}'
+    : '#stage{position:absolute;top:0;left:0;width:100vw;height:100vh}';
+  res.set('Cache-Control', 'no-store');
+  res.send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="30">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip Status</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a2342;color:#fff;
+  font-family:Arial,Helvetica,"Noto Sans SC","Microsoft YaHei","PingFang SC",sans-serif}
+${boardCss}
+${stageCss}
+</style></head><body>
+<div id="stage">
+<table class="frame"><tr>
+<td class="boardcell">
+  <table class="head"><tr>
+    <td><div class="title">TODAY'S TRIPS</div><div class="date">${nzDateLong()}</div></td>
+    <td class="clock">${nzClock().replace(' ','<span class="ap">')}</span></td>
+  </tr></table>
+  <table class="cols"><tr><td style="width:42%">TRIP TIME</td><td style="text-align:center">STATUS</td></tr></table>
+  <table class="rows">${rows}</table>
+</td>
+<td class="side">
+  <div class="msg-en">Please fill up the online check in forms that were sent to your email</div>
+  <div class="msg-zh">请填写已发送至您电子邮箱的在线登记表格</div>
+  <div class="divider"></div>
+  <div class="msg-en">If your trip has been cancelled, please speak with our staff to reschedule or process your refund</div>
+  <div class="msg-zh">如果您的行程已被取消，请与我们的工作人员联系，以重新安排行程或办理退款</div>
+</td>
+</tr></table>
+</div>
+</body></html>`);
+});
+
+// ---- Controller ----
+function pinOk(req) {
+  const pin = process.env.BOARD_PIN;
+  if (!pin) return true;
+  return (req.query.pin || (req.body && req.body.pin)) === pin;
+}
+
+router.get('/board/control', (req, res) => {
+  if (!pinOk(req)) return res.status(401).send('PIN required: /board/control?pin=XXXX');
+  const pin = process.env.BOARD_PIN ? `<input type="hidden" name="pin" value="${req.query.pin}">` : '';
+  const btn = (time, key, current) =>
+    `<button name="status" value="${key}" class="b ${STATUSES[key].cls}${current === key ? ' on' : ''}">${STATUSES[key].label}</button>`;
+
+  const rows = TRIP_TIMES.map(t => {
+    const cur = getStatus(t), on = isShown(t), id = 't' + t.replace(':', '');
+    const sv = state.spaces[t];
+    const num = typeof sv === 'number' ? sv : '';
+    const sb = (mode, text, active) => `<button name="mode" value="${mode}" class="sb${active ? ' on' : ''}">${text}</button>`;
+    return `<div class="row${on ? '' : ' off'}" id="${id}"><div class="line">
+      <form method="post" action="/board/show" class="chk">${pin}
+        <input type="hidden" name="time" value="${t}"><input type="hidden" name="show" value="0">
+        <label><input type="checkbox" name="show" value="1"${on ? ' checked' : ''} onchange="this.form.submit()"> ${label12(t)}</label>
+        <noscript><button>Save</button></noscript></form>
+      <form method="post" action="/board/set" class="btns">${pin}
+        <input type="hidden" name="time" value="${t}">
+        ${Object.keys(STATUSES).map(k => btn(t, k, cur)).join('')}</form></div>
+      <form method="post" action="/board/spaces" class="sp">${pin}
+        <input type="hidden" name="time" value="${t}">
+        <span>Spaces:</span>
+        <input type="number" name="n" min="0" max="999" placeholder="number" value="${num}">
+        ${sb('num', 'Set', typeof sv === 'number' && sv > 0)}
+        ${sb('limited', 'Limited', sv === 'limited')}
+        ${sb('full', 'Fully booked', sv === 'full' || sv === 0)}
+        ${sb('clear', 'Clear', false)}
+      </form></div>`;
+  }).join('');
+
+  const all = `<div class="row all"><div class="line"><div class="chk"><b>ALL SHOWN TRIPS</b></div>
+    <form method="post" action="/board/set" class="btns">${pin}
+    <input type="hidden" name="time" value="all">
+    ${Object.keys(STATUSES).map(k => btn('all', k, null)).join('')}</form></div></div>`;
+
+  res.send(`<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Trip Board Controller</title>
+<style>
+body{font-family:Arial,sans-serif;background:#eef1f5;margin:0;padding:20px;color:#0a2342}
+h1{margin:0 0 4px}a{color:#0a2342}
+.row{background:#fff;padding:8px 12px;margin:8px 0;border-radius:8px}
+.line{display:flex;gap:8px;align-items:center}
+.sp{display:flex;gap:6px;align-items:center;margin:6px 0 2px 178px;font-size:14px}
+.sp input[type=number]{width:90px;padding:8px;font-size:15px;border:2px solid #c3ccd8;border-radius:6px}
+.sb{padding:8px 12px;font-size:14px;font-weight:bold;border:2px solid #c3ccd8;background:#f4f6f9;color:#0a2342;border-radius:6px;cursor:pointer}
+.sb.on{background:#0a2342;color:#fff;border-color:#0a2342}
+.row.off .sp{opacity:.35}
+.row.all{background:#dfe6ee;margin-bottom:20px}
+.chk{width:170px;font-weight:bold;font-size:18px}
+.chk label{cursor:pointer;display:block;padding:10px 0}
+.chk input[type=checkbox]{width:20px;height:20px;vertical-align:middle;margin-right:6px}
+.btns{flex:1;display:flex;gap:8px}
+.row.off .btns{opacity:.35}.row.off .chk{color:#8a97a8}
+.b{flex:1;padding:14px 6px;font-size:15px;font-weight:bold;border:3px solid transparent;border-radius:6px;cursor:pointer;opacity:.45}
+.b.on{opacity:1;border-color:#0a2342}
+.pending{background:#ffc72c;color:#0a2342}.open{background:#1fa74a;color:#fff}.cancelled{background:#d62828;color:#fff}
+</style></head><body>
+<h1>Trip Board Controller</h1>
+<p>Tick the trip times that are running today &ndash; unticked times are hidden from the TV (default: trips up to 1:00 PM). Changes show on the TV within 30 seconds. Add a spaces number, or mark a trip Limited / Fully booked, to show a small note under its status on the TV. Everything resets each new day. <a href="/board" target="_blank">Open TV view</a></p>
+${all}${rows}
+</body></html>`);
+});
+
+router.post('/board/set', express.urlencoded({ extended: false }), (req, res) => {
+  if (!pinOk(req)) return res.status(401).send('PIN required');
+  const { time, status } = req.body;
+  if (STATUSES[status]) {
+    freshDay();
+    if (time === 'all') TRIP_TIMES.filter(isShown).forEach(t => (state.status[t] = status));
+    else if (TRIP_TIMES.includes(time)) state.status[time] = status;
+  }
+  const pinQ = process.env.BOARD_PIN ? `?pin=${encodeURIComponent(req.body.pin || '')}` : '';
+  res.redirect('/board/control' + pinQ + (TRIP_TIMES.includes(time) ? '#t' + time.replace(':', '') : ''));
+});
+
+router.post('/board/show', express.urlencoded({ extended: false }), (req, res) => {
+  if (!pinOk(req)) return res.status(401).send('PIN required');
+  const { time } = req.body;
+  if (TRIP_TIMES.includes(time)) {
+    freshDay();
+    state.shown[time] = [].concat(req.body.show).includes('1');
+  }
+  const pinQ = process.env.BOARD_PIN ? `?pin=${encodeURIComponent(req.body.pin || '')}` : '';
+  res.redirect('/board/control' + pinQ + (TRIP_TIMES.includes(time) ? '#t' + time.replace(':', '') : ''));
+});
+
+router.post('/board/spaces', express.urlencoded({ extended: false }), (req, res) => {
+  if (!pinOk(req)) return res.status(401).send('PIN required');
+  const { time, mode, n } = req.body;
+  if (TRIP_TIMES.includes(time)) {
+    freshDay();
+    if (mode === 'limited' || mode === 'full') state.spaces[time] = mode;
+    else if (mode === 'clear') delete state.spaces[time];
+    else if (mode === 'num' && /^\d{1,3}$/.test(String(n || '').trim())) state.spaces[time] = parseInt(n, 10);
+  }
+  const pinQ = process.env.BOARD_PIN ? `?pin=${encodeURIComponent(req.body.pin || '')}` : '';
+  res.redirect('/board/control' + pinQ + (TRIP_TIMES.includes(time) ? '#t' + time.replace(':', '') : ''));
+});
+
+module.exports = router;
